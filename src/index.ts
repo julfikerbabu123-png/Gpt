@@ -20,9 +20,36 @@ function randomId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID()}`;
 }
 
-async function sha256(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+export function generateOtpCode(): string {
+  // Rejection sampling avoids modulo bias when mapping 32 random bits to six digits.
+  const range = 0x100000000;
+  const limit = Math.floor(range / 1000000) * 1000000;
+  const value = new Uint32Array(1);
+  do {
+    crypto.getRandomValues(value);
+  } while (value[0] >= limit);
+  return String(value[0] % 1000000).padStart(6, "0");
+}
+
+export async function otpDigest(code: string, secret: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const digest = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(code));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqual(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return difference === 0;
 }
 
 function cleanEmail(value: unknown): string | null {
@@ -65,8 +92,8 @@ app.post("/api/otp/request", async (c) => {
   const body = await c.req.json<{ email?: unknown }>().catch(() => null);
   const email = cleanEmail(body?.email);
   if (!email) return c.json({ error: "A valid email is required" }, 400);
-  if (!c.env.RESEND_API_KEY || !c.env.EMAIL_FROM) {
-    return c.json({ error: "Email delivery is not configured" }, 503);
+  if (!c.env.RESEND_API_KEY || !c.env.EMAIL_FROM || !c.env.SESSION_SECRET || c.env.SESSION_SECRET.length < 32) {
+    return c.json({ error: "Email delivery or OTP security is not configured" }, 503);
   }
 
   const recent = await c.env.DB.prepare(
@@ -76,12 +103,12 @@ app.post("/api/otp/request", async (c) => {
     return c.json({ error: "Too many OTP requests. Try again later." }, 429);
   }
 
-  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+  const code = generateOtpCode();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
   const otpId = randomId("otp");
   await c.env.DB.prepare(
     "INSERT INTO otp_codes (id, email, code_hash, expires_at) VALUES (?, ?, ?, ?)",
-  ).bind(otpId, email, await sha256(code), expiresAt).run();
+  ).bind(otpId, email, await otpDigest(code, c.env.SESSION_SECRET), expiresAt).run();
 
   const mail = await fetch("https://api.resend.com/emails", {
     method: "POST",
@@ -125,10 +152,13 @@ app.post("/api/otp/verify", async (c) => {
     return c.json({ error: "Invalid or expired OTP" }, 401);
   }
 
-  const suppliedHash = await sha256(code);
+  if (!c.env.SESSION_SECRET || c.env.SESSION_SECRET.length < 32) {
+    return c.json({ error: "OTP security is not configured" }, 503);
+  }
+  const suppliedHash = await otpDigest(code, c.env.SESSION_SECRET);
   const expected = await c.env.DB.prepare("SELECT code_hash FROM otp_codes WHERE id = ?")
     .bind(otp.id).first<{ code_hash: string }>();
-  if (!expected || suppliedHash !== expected.code_hash) {
+  if (!expected || !constantTimeEqual(suppliedHash, expected.code_hash)) {
     return c.json({ error: "Invalid or expired OTP" }, 401);
   }
 
