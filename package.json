@@ -1,0 +1,23 @@
+{
+  "name": "gpt-personal-ai-agent",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --env staging",
+    "deploy:staging": "wrangler deploy --env staging",
+    "deploy:production": "echo 'Production deployment is intentionally disabled. Add approval and run a reviewed release command.' && exit 1",
+    "db:migrate:staging": "wrangler d1 migrations apply gpt-staging --env staging",
+    "db:migrate:production": "echo 'Production migrations require explicit approval.' && exit 1",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "hono": "^4.9.6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250906.0",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.35.0"
+  }
+}

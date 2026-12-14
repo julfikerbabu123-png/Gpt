@@ -1,0 +1,29 @@
+name = "gpt-personal-ai-agent"
+main = "src/index.ts"
+compatibility_date = "2025-09-06"
+
+[vars]
+ENVIRONMENT = "development"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "gpt-staging"
+database_id = "REPLACE_WITH_STAGING_DATABASE_ID"
+
+[ai]
+binding = "AI"
+
+[env.staging]
+name = "gpt-personal-ai-agent-staging"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "gpt-staging"
+database_id = "REPLACE_WITH_STAGING_DATABASE_ID"
+
+[env.staging.ai]
+binding = "AI"
+
+[env.staging.vars]
+ENVIRONMENT = "staging"
+ENABLE_DEV_OTP = "true"
