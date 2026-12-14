@@ -1,5 +1,22 @@
 import { describe, expect, it } from "vitest";
-import app from "../src/index";
+import app, { generateOtpCode, otpDigest } from "../src/index";
+
+describe("OTP security helpers", () => {
+  it("generates six-digit OTP codes, including leading zeroes", () => {
+    for (let index = 0; index < 100; index += 1) {
+      expect(generateOtpCode()).toMatch(/^\\d{6}$/);
+    }
+  });
+
+  it("uses a keyed HMAC digest that changes with the secret", async () => {
+    const digest = await otpDigest("012345", "a-long-test-secret-that-is-at-least-32-chars");
+    const sameDigest = await otpDigest("012345", "a-long-test-secret-that-is-at-least-32-chars");
+    const otherSecretDigest = await otpDigest("012345", "a-different-test-secret-that-is-also-long-32");
+    expect(digest).toBe(sameDigest);
+    expect(digest).not.toBe(otherSecretDigest);
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  });
+});
 
 describe("Gpt API", () => {
   it("returns health status", async () => {
