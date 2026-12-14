@@ -73,6 +73,22 @@ async function incrementRateLimit(
   return row?.request_count ?? Number.MAX_SAFE_INTEGER;
 }
 
+export function normalizeChatMessages(
+  value: unknown,
+): Array<{ role: "user" | "assistant"; content: string }> | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 50) return null;
+  const messages = value.filter(
+    (item): item is { role: "user" | "assistant"; content: string } =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as { content?: unknown }).content === "string" &&
+      (item as { content: string }).content.length > 0 &&
+      (item as { content: string }).content.length <= 12000 &&
+      ["user", "assistant"].includes((item as { role?: unknown }).role as string),
+  );
+  return messages.length > 0 && messages.some((item) => item.role === "user") ? messages : null;
+}
+
 function cleanEmail(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const email = value.trim().toLowerCase();
@@ -314,24 +330,9 @@ app.post("/api/workspaces/:workspaceId/orders", async (c) => {
 app.post("/api/chat", async (c) => {
   if (!c.env.AI) return c.json({ error: "AI binding is not configured" }, 503);
   const body = await c.req.json<{ messages?: unknown }>().catch(() => null);
-  if (!Array.isArray(body?.messages) || body.messages.length === 0) {
-    return c.json({ error: "messages array is required" }, 400);
-  }
-  if (body.messages.length > 50) {
-    return c.json({ error: "A maximum of 50 messages is allowed" }, 400);
-  }
-  // System instructions are server-controlled; never accept them from the client.
-  const messages = body.messages.filter(
-    (item): item is { role: "user" | "assistant"; content: string } =>
-      typeof item === "object" &&
-      item !== null &&
-      typeof (item as { content?: unknown }).content === "string" &&
-      (item as { content: string }).content.length > 0 &&
-      (item as { content: string }).content.length <= 12000 &&
-      ["user", "assistant"].includes((item as { role?: unknown }).role as string),
-  );
-  if (!messages.length || !messages.some((item) => item.role === "user")) {
-    return c.json({ error: "At least one valid user message is required" }, 400);
+  const messages = normalizeChatMessages(body?.messages);
+  if (!messages) {
+    return c.json({ error: "Valid user messages are required (maximum 50 messages; 12,000 characters each)" }, 400);
   }
 
   const result = await c.env.AI.run("@cf/openai/gpt-oss-20b", { messages });
