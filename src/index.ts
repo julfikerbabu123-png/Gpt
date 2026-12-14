@@ -6,7 +6,8 @@ type Bindings = {
   AI: Ai;
   ENVIRONMENT: string;
   SESSION_SECRET: string;
-  ENABLE_DEV_OTP: string;
+  RESEND_API_KEY: string;
+  EMAIL_FROM: string;
 };
 
 type Variables = {
@@ -19,9 +20,73 @@ function randomId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID()}`;
 }
 
-async function sha256(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+export function generateOtpCode(): string {
+  // Rejection sampling avoids modulo bias when mapping 32 random bits to six digits.
+  const range = 0x100000000;
+  const limit = Math.floor(range / 1000000) * 1000000;
+  const value = new Uint32Array(1);
+  do {
+    crypto.getRandomValues(value);
+  } while (value[0] >= limit);
+  return String(value[0] % 1000000).padStart(6, "0");
+}
+
+export async function otpDigest(code: string, secret: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const digest = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(code));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeEqual(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return difference === 0;
+}
+
+async function incrementRateLimit(
+  db: D1Database,
+  key: string,
+): Promise<number> {
+  const row = await db.prepare(
+    `INSERT INTO otp_rate_limits (scope_key, window_started_at, request_count)
+     VALUES (?, CURRENT_TIMESTAMP, 1)
+     ON CONFLICT(scope_key) DO UPDATE SET
+       request_count = CASE
+         WHEN otp_rate_limits.window_started_at <= datetime('now', '-15 minutes') THEN 1
+         ELSE otp_rate_limits.request_count + 1
+       END,
+       window_started_at = CASE
+         WHEN otp_rate_limits.window_started_at <= datetime('now', '-15 minutes') THEN CURRENT_TIMESTAMP
+         ELSE otp_rate_limits.window_started_at
+       END
+     RETURNING request_count`,
+  ).bind(key).first<{ request_count: number }>();
+  return row?.request_count ?? Number.MAX_SAFE_INTEGER;
+}
+
+export function normalizeChatMessages(
+  value: unknown,
+): Array<{ role: "user" | "assistant"; content: string }> | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 50) return null;
+  const messages = value.filter(
+    (item): item is { role: "user" | "assistant"; content: string } =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as { content?: unknown }).content === "string" &&
+      (item as { content: string }).content.length > 0 &&
+      (item as { content: string }).content.length <= 12000 &&
+      ["user", "assistant"].includes((item as { role?: unknown }).role as string),
+  );
+  return messages.length > 0 && messages.some((item) => item.role === "user") ? messages : null;
 }
 
 function cleanEmail(value: unknown): string | null {
@@ -64,50 +129,92 @@ app.post("/api/otp/request", async (c) => {
   const body = await c.req.json<{ email?: unknown }>().catch(() => null);
   const email = cleanEmail(body?.email);
   if (!email) return c.json({ error: "A valid email is required" }, 400);
+  if (!c.env.RESEND_API_KEY || !c.env.EMAIL_FROM || !c.env.SESSION_SECRET || c.env.SESSION_SECRET.length < 32) {
+    return c.json({ error: "Email delivery or OTP security is not configured" }, 503);
+  }
 
-  const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+  const emailRateKey = await otpDigest(`otp-rate:email:${email}`, c.env.SESSION_SECRET);
+  const emailRequests = await incrementRateLimit(c.env.DB, `email:${emailRateKey}`);
+  const clientIp = c.req.header("cf-connecting-ip");
+  if (clientIp) {
+    const ipRateKey = await otpDigest(`otp-rate:ip:${clientIp}`, c.env.SESSION_SECRET);
+    const ipRequests = await incrementRateLimit(c.env.DB, `ip:${ipRateKey}`);
+    if (ipRequests > 10) {
+      return c.json({ error: "Too many OTP requests. Try again later." }, 429);
+    }
+  }
+  if (emailRequests > 3) {
+    return c.json({ error: "Too many OTP requests. Try again later." }, 429);
+  }
+
+  const code = generateOtpCode();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const otpId = randomId("otp");
   await c.env.DB.prepare(
     "INSERT INTO otp_codes (id, email, code_hash, expires_at) VALUES (?, ?, ?, ?)",
-  )
-    .bind(randomId("otp"), email, await sha256(code), expiresAt)
-    .run();
+  ).bind(otpId, email, await otpDigest(code, c.env.SESSION_SECRET), expiresAt).run();
 
-  // Production must provide an email provider. Staging-only response avoids exposing OTP in production.
-  const response: Record<string, unknown> = {
-    ok: true,
-    message: "If the email is registered or eligible, an OTP has been sent.",
-  };
-  if (c.env.ENVIRONMENT === "staging" && c.env.ENABLE_DEV_OTP === "true") {
-    response.devOtp = code;
+  const mail = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: c.env.EMAIL_FROM,
+      to: [email],
+      subject: "Your Personal AI Agent sign-in code",
+      text: `Your sign-in code is ${code}. It expires in 10 minutes. If you did not request this, ignore this email.`,
+    }),
+  });
+  if (!mail.ok) {
+    await c.env.DB.prepare("DELETE FROM otp_codes WHERE id = ?").bind(otpId).run();
+    return c.json({ error: "Unable to send OTP email. Please try again later." }, 502);
   }
-  return c.json(response, 202);
+  return c.json({ ok: true, message: "If eligible, a sign-in code has been sent." }, 202);
 });
 
 app.post("/api/otp/verify", async (c) => {
   const body = await c.req.json<{ email?: unknown; code?: unknown }>().catch(() => null);
   const email = cleanEmail(body?.email);
   const code = typeof body?.code === "string" ? body.code.trim() : "";
-  if (!email || !/^\d{6}$/.test(code)) return c.json({ error: "Email and 6-digit OTP are required" }, 400);
+  if (!email || !/^\d{6}$/.test(code)) {
+    return c.json({ error: "Email and 6-digit OTP are required" }, 400);
+  }
 
-  const codeHash = await sha256(code);
   const otp = await c.env.DB.prepare(
-    "SELECT id, expires_at, consumed_at FROM otp_codes WHERE email = ? AND code_hash = ? ORDER BY created_at DESC LIMIT 1",
-  )
-    .bind(email, codeHash)
-    .first<{ id: string; expires_at: string; consumed_at: string | null }>();
-
-  if (!otp || otp.consumed_at || new Date(otp.expires_at).getTime() < Date.now()) {
+    "SELECT id, expires_at, consumed_at, attempt_count FROM otp_codes WHERE email = ? ORDER BY created_at DESC LIMIT 1",
+  ).bind(email).first<{ id: string; expires_at: string; consumed_at: string | null; attempt_count: number }>();
+  if (!otp || otp.consumed_at || new Date(otp.expires_at).getTime() < Date.now() || otp.attempt_count >= 5) {
     return c.json({ error: "Invalid or expired OTP" }, 401);
   }
 
-  await c.env.DB.prepare("UPDATE otp_codes SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .bind(otp.id)
-    .run();
+  const attempt = await c.env.DB.prepare(
+    "UPDATE otp_codes SET attempt_count = attempt_count + 1 WHERE id = ? AND consumed_at IS NULL AND attempt_count < 5 AND julianday(expires_at) > julianday('now')",
+  ).bind(otp.id).run();
+  if ((attempt.meta?.changes ?? 0) !== 1) {
+    return c.json({ error: "Invalid or expired OTP" }, 401);
+  }
+
+  if (!c.env.SESSION_SECRET || c.env.SESSION_SECRET.length < 32) {
+    return c.json({ error: "OTP security is not configured" }, 503);
+  }
+  const suppliedHash = await otpDigest(code, c.env.SESSION_SECRET);
+  const expected = await c.env.DB.prepare("SELECT code_hash FROM otp_codes WHERE id = ?")
+    .bind(otp.id).first<{ code_hash: string }>();
+  if (!expected || !constantTimeEqual(suppliedHash, expected.code_hash)) {
+    return c.json({ error: "Invalid or expired OTP" }, 401);
+  }
+
+  const consumed = await c.env.DB.prepare(
+    "UPDATE otp_codes SET consumed_at = CURRENT_TIMESTAMP WHERE id = ? AND consumed_at IS NULL AND attempt_count <= 5",
+  ).bind(otp.id).run();
+  if ((consumed.meta?.changes ?? 0) !== 1) {
+    return c.json({ error: "Invalid or expired OTP" }, 401);
+  }
 
   let user = await c.env.DB.prepare("SELECT id, email FROM users WHERE email = ?")
-    .bind(email)
-    .first<{ id: string; email: string }>();
+    .bind(email).first<{ id: string; email: string }>();
   if (!user) {
     const id = randomId("usr");
     await c.env.DB.prepare("INSERT INTO users (id, email) VALUES (?, ?)").bind(id, email).run();
@@ -116,8 +223,7 @@ app.post("/api/otp/verify", async (c) => {
 
   const sessionId = randomId("ses");
   await c.env.DB.prepare("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)")
-    .bind(sessionId, user.id, new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString())
-    .run();
+    .bind(sessionId, user.id, new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()).run();
   secureCookie(c, "session", sessionId, 30 * 24 * 60 * 60);
   return c.json({ ok: true, user: { id: user.id, email: user.email } });
 });
@@ -139,7 +245,7 @@ app.use("/api/*", async (c, next) => {
   if (!sessionId) return c.json({ error: "Authentication required" }, 401);
 
   const user = await c.env.DB.prepare(
-    "SELECT users.id, users.email FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = ? AND sessions.expires_at > CURRENT_TIMESTAMP",
+    "SELECT users.id, users.email FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = ? AND julianday(sessions.expires_at) > julianday('now')",
   )
     .bind(sessionId)
     .first<{ id: string; email: string }>();
@@ -224,17 +330,10 @@ app.post("/api/workspaces/:workspaceId/orders", async (c) => {
 app.post("/api/chat", async (c) => {
   if (!c.env.AI) return c.json({ error: "AI binding is not configured" }, 503);
   const body = await c.req.json<{ messages?: unknown }>().catch(() => null);
-  if (!Array.isArray(body?.messages) || body.messages.length === 0) {
-    return c.json({ error: "messages array is required" }, 400);
+  const messages = normalizeChatMessages(body?.messages);
+  if (!messages) {
+    return c.json({ error: "Valid user messages are required (maximum 50 messages; 12,000 characters each)" }, 400);
   }
-  const messages = body.messages.filter(
-    (item): item is { role: "system" | "user" | "assistant"; content: string } =>
-      typeof item === "object" &&
-      item !== null &&
-      typeof (item as { content?: unknown }).content === "string" &&
-      ["system", "user", "assistant"].includes((item as { role?: unknown }).role as string),
-  );
-  if (!messages.length) return c.json({ error: "No valid messages provided" }, 400);
 
   const result = await c.env.AI.run("@cf/openai/gpt-oss-20b", { messages });
   return c.json({ result });

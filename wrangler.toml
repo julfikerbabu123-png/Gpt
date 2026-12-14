@@ -26,4 +26,3 @@ binding = "AI"
 
 [env.staging.vars]
 ENVIRONMENT = "staging"
-ENABLE_DEV_OTP = "true"
