@@ -171,7 +171,7 @@ app.use("/api/*", async (c, next) => {
   if (!sessionId) return c.json({ error: "Authentication required" }, 401);
 
   const user = await c.env.DB.prepare(
-    "SELECT users.id, users.email FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = ? AND sessions.expires_at > CURRENT_TIMESTAMP",
+    "SELECT users.id, users.email FROM sessions JOIN users ON users.id = sessions.user_id WHERE sessions.id = ? AND julianday(sessions.expires_at) > julianday('now')",
   )
     .bind(sessionId)
     .first<{ id: string; email: string }>();
