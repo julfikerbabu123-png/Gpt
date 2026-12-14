@@ -14,9 +14,16 @@ jobs:
         with:
           node-version: 22.19
           cache: npm
+      - name: Regenerate lockfile for patched test dependencies
+        run: npm install --package-lock-only --ignore-scripts
       - run: npm ci
       - name: Dependency security audit
         run: npm audit --json > npm-audit.json || true
+      - name: Upload generated lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-package-lock
+          path: package-lock.json
       - name: Upload dependency audit report
         uses: actions/upload-artifact@v4
         with:
