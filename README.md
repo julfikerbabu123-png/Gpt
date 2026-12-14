@@ -10,7 +10,7 @@ cp .env.example .dev.vars
 npx wrangler d1 create gpt-staging
 ```
 
-Set the generated D1 database ID in `wrangler.toml`, then:
+Set the generated D1 database ID in `wrangler.toml`. Configure `RESEND_API_KEY` as a Cloudflare secret and set `EMAIL_FROM` to an address on your verified Resend domain for the staging environment. Apply migrations in order, then:
 
 ```bash
 npm run db:migrate:staging
@@ -26,7 +26,7 @@ npm run dev
 
 ## Included foundations
 
-- Email OTP and session cookies
+- Email OTP via Resend, request throttling, five-attempt limit, and session cookies
 - Workspace ownership and membership
 - Workspace-scoped orders API
 - D1 migrations
