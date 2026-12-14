@@ -4,7 +4,7 @@ import app, { generateOtpCode, otpDigest } from "../src/index";
 describe("OTP security helpers", () => {
   it("generates six-digit OTP codes, including leading zeroes", () => {
     for (let index = 0; index < 100; index += 1) {
-      expect(generateOtpCode()).toMatch(/^\\d{6}$/);
+      expect(generateOtpCode()).toMatch(/^\d{6}$/);
     }
   });
 
