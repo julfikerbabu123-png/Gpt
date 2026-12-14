@@ -6,7 +6,8 @@ type Bindings = {
   AI: Ai;
   ENVIRONMENT: string;
   SESSION_SECRET: string;
-  ENABLE_DEV_OTP: string;
+  RESEND_API_KEY: string;
+  EMAIL_FROM: string;
 };
 
 type Variables = {
@@ -64,50 +65,82 @@ app.post("/api/otp/request", async (c) => {
   const body = await c.req.json<{ email?: unknown }>().catch(() => null);
   const email = cleanEmail(body?.email);
   if (!email) return c.json({ error: "A valid email is required" }, 400);
+  if (!c.env.RESEND_API_KEY || !c.env.EMAIL_FROM) {
+    return c.json({ error: "Email delivery is not configured" }, 503);
+  }
+
+  const recent = await c.env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM otp_codes WHERE email = ? AND created_at >= datetime('now', '-15 minutes')",
+  ).bind(email).first<{ count: number }>();
+  if ((recent?.count ?? 0) >= 3) {
+    return c.json({ error: "Too many OTP requests. Try again later." }, 429);
+  }
 
   const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+  const otpId = randomId("otp");
   await c.env.DB.prepare(
     "INSERT INTO otp_codes (id, email, code_hash, expires_at) VALUES (?, ?, ?, ?)",
-  )
-    .bind(randomId("otp"), email, await sha256(code), expiresAt)
-    .run();
+  ).bind(otpId, email, await sha256(code), expiresAt).run();
 
-  // Production must provide an email provider. Staging-only response avoids exposing OTP in production.
-  const response: Record<string, unknown> = {
-    ok: true,
-    message: "If the email is registered or eligible, an OTP has been sent.",
-  };
-  if (c.env.ENVIRONMENT === "staging" && c.env.ENABLE_DEV_OTP === "true") {
-    response.devOtp = code;
+  const mail = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: \`Bearer \${c.env.RESEND_API_KEY}\`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: c.env.EMAIL_FROM,
+      to: [email],
+      subject: "Your Personal AI Agent sign-in code",
+      text: \`Your sign-in code is \${code}. It expires in 10 minutes. If you did not request this, ignore this email.\`,
+    }),
+  });
+  if (!mail.ok) {
+    await c.env.DB.prepare("DELETE FROM otp_codes WHERE id = ?").bind(otpId).run();
+    return c.json({ error: "Unable to send OTP email. Please try again later." }, 502);
   }
-  return c.json(response, 202);
+  return c.json({ ok: true, message: "If eligible, a sign-in code has been sent." }, 202);
 });
 
 app.post("/api/otp/verify", async (c) => {
   const body = await c.req.json<{ email?: unknown; code?: unknown }>().catch(() => null);
   const email = cleanEmail(body?.email);
   const code = typeof body?.code === "string" ? body.code.trim() : "";
-  if (!email || !/^\d{6}$/.test(code)) return c.json({ error: "Email and 6-digit OTP are required" }, 400);
+  if (!email || !/^\d{6}$/.test(code)) {
+    return c.json({ error: "Email and 6-digit OTP are required" }, 400);
+  }
 
-  const codeHash = await sha256(code);
   const otp = await c.env.DB.prepare(
-    "SELECT id, expires_at, consumed_at FROM otp_codes WHERE email = ? AND code_hash = ? ORDER BY created_at DESC LIMIT 1",
-  )
-    .bind(email, codeHash)
-    .first<{ id: string; expires_at: string; consumed_at: string | null }>();
-
-  if (!otp || otp.consumed_at || new Date(otp.expires_at).getTime() < Date.now()) {
+    "SELECT id, expires_at, consumed_at, attempt_count FROM otp_codes WHERE email = ? ORDER BY created_at DESC LIMIT 1",
+  ).bind(email).first<{ id: string; expires_at: string; consumed_at: string | null; attempt_count: number }>();
+  if (!otp || otp.consumed_at || new Date(otp.expires_at).getTime() < Date.now() || otp.attempt_count >= 5) {
     return c.json({ error: "Invalid or expired OTP" }, 401);
   }
 
-  await c.env.DB.prepare("UPDATE otp_codes SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?")
-    .bind(otp.id)
-    .run();
+  const attempt = await c.env.DB.prepare(
+    "UPDATE otp_codes SET attempt_count = attempt_count + 1 WHERE id = ? AND consumed_at IS NULL AND attempt_count < 5 AND julianday(expires_at) > julianday('now')",
+  ).bind(otp.id).run();
+  if ((attempt.meta?.changes ?? 0) !== 1) {
+    return c.json({ error: "Invalid or expired OTP" }, 401);
+  }
+
+  const suppliedHash = await sha256(code);
+  const expected = await c.env.DB.prepare("SELECT code_hash FROM otp_codes WHERE id = ?")
+    .bind(otp.id).first<{ code_hash: string }>();
+  if (!expected || suppliedHash !== expected.code_hash) {
+    return c.json({ error: "Invalid or expired OTP" }, 401);
+  }
+
+  const consumed = await c.env.DB.prepare(
+    "UPDATE otp_codes SET consumed_at = CURRENT_TIMESTAMP WHERE id = ? AND consumed_at IS NULL AND attempt_count <= 5",
+  ).bind(otp.id).run();
+  if ((consumed.meta?.changes ?? 0) !== 1) {
+    return c.json({ error: "Invalid or expired OTP" }, 401);
+  }
 
   let user = await c.env.DB.prepare("SELECT id, email FROM users WHERE email = ?")
-    .bind(email)
-    .first<{ id: string; email: string }>();
+    .bind(email).first<{ id: string; email: string }>();
   if (!user) {
     const id = randomId("usr");
     await c.env.DB.prepare("INSERT INTO users (id, email) VALUES (?, ?)").bind(id, email).run();
@@ -116,8 +149,7 @@ app.post("/api/otp/verify", async (c) => {
 
   const sessionId = randomId("ses");
   await c.env.DB.prepare("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)")
-    .bind(sessionId, user.id, new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString())
-    .run();
+    .bind(sessionId, user.id, new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()).run();
   secureCookie(c, "session", sessionId, 30 * 24 * 60 * 60);
   return c.json({ ok: true, user: { id: user.id, email: user.email } });
 });
