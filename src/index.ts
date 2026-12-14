@@ -52,6 +52,27 @@ function constantTimeEqual(left: string, right: string): boolean {
   return difference === 0;
 }
 
+async function incrementRateLimit(
+  db: D1Database,
+  key: string,
+): Promise<number> {
+  const row = await db.prepare(
+    `INSERT INTO otp_rate_limits (scope_key, window_started_at, request_count)
+     VALUES (?, CURRENT_TIMESTAMP, 1)
+     ON CONFLICT(scope_key) DO UPDATE SET
+       request_count = CASE
+         WHEN otp_rate_limits.window_started_at <= datetime('now', '-15 minutes') THEN 1
+         ELSE otp_rate_limits.request_count + 1
+       END,
+       window_started_at = CASE
+         WHEN otp_rate_limits.window_started_at <= datetime('now', '-15 minutes') THEN CURRENT_TIMESTAMP
+         ELSE otp_rate_limits.window_started_at
+       END
+     RETURNING request_count`,
+  ).bind(key).first<{ request_count: number }>();
+  return row?.request_count ?? Number.MAX_SAFE_INTEGER;
+}
+
 function cleanEmail(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const email = value.trim().toLowerCase();
@@ -96,10 +117,17 @@ app.post("/api/otp/request", async (c) => {
     return c.json({ error: "Email delivery or OTP security is not configured" }, 503);
   }
 
-  const recent = await c.env.DB.prepare(
-    "SELECT COUNT(*) AS count FROM otp_codes WHERE email = ? AND created_at >= datetime('now', '-15 minutes')",
-  ).bind(email).first<{ count: number }>();
-  if ((recent?.count ?? 0) >= 3) {
+  const emailRateKey = await otpDigest(`otp-rate:email:${email}`, c.env.SESSION_SECRET);
+  const emailRequests = await incrementRateLimit(c.env.DB, `email:${emailRateKey}`);
+  const clientIp = c.req.header("cf-connecting-ip");
+  if (clientIp) {
+    const ipRateKey = await otpDigest(`otp-rate:ip:${clientIp}`, c.env.SESSION_SECRET);
+    const ipRequests = await incrementRateLimit(c.env.DB, `ip:${ipRateKey}`);
+    if (ipRequests > 10) {
+      return c.json({ error: "Too many OTP requests. Try again later." }, 429);
+    }
+  }
+  if (emailRequests > 3) {
     return c.json({ error: "Too many OTP requests. Try again later." }, 429);
   }
 
