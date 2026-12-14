@@ -86,14 +86,14 @@ app.post("/api/otp/request", async (c) => {
   const mail = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {
-      Authorization: \`Bearer \${c.env.RESEND_API_KEY}\`,
+      Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
       from: c.env.EMAIL_FROM,
       to: [email],
       subject: "Your Personal AI Agent sign-in code",
-      text: \`Your sign-in code is \${code}. It expires in 10 minutes. If you did not request this, ignore this email.\`,
+      text: `Your sign-in code is ${code}. It expires in 10 minutes. If you did not request this, ignore this email.`,
     }),
   });
   if (!mail.ok) {
