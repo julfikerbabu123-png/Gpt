@@ -317,14 +317,22 @@ app.post("/api/chat", async (c) => {
   if (!Array.isArray(body?.messages) || body.messages.length === 0) {
     return c.json({ error: "messages array is required" }, 400);
   }
+  if (body.messages.length > 50) {
+    return c.json({ error: "A maximum of 50 messages is allowed" }, 400);
+  }
+  // System instructions are server-controlled; never accept them from the client.
   const messages = body.messages.filter(
-    (item): item is { role: "system" | "user" | "assistant"; content: string } =>
+    (item): item is { role: "user" | "assistant"; content: string } =>
       typeof item === "object" &&
       item !== null &&
       typeof (item as { content?: unknown }).content === "string" &&
-      ["system", "user", "assistant"].includes((item as { role?: unknown }).role as string),
+      (item as { content: string }).content.length > 0 &&
+      (item as { content: string }).content.length <= 12000 &&
+      ["user", "assistant"].includes((item as { role?: unknown }).role as string),
   );
-  if (!messages.length) return c.json({ error: "No valid messages provided" }, 400);
+  if (!messages.length || !messages.some((item) => item.role === "user")) {
+    return c.json({ error: "At least one valid user message is required" }, 400);
+  }
 
   const result = await c.env.AI.run("@cf/openai/gpt-oss-20b", { messages });
   return c.json({ result });
