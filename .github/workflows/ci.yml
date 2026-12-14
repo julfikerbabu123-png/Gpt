@@ -15,5 +15,12 @@ jobs:
           node-version: 22.19
           cache: npm
       - run: npm ci
+      - name: Dependency security audit
+        run: npm audit --json > npm-audit.json || true
+      - name: Upload dependency audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-audit-report
+          path: npm-audit.json
       - run: npm run typecheck
       - run: npm test
