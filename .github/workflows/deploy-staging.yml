@@ -1,0 +1,110 @@
+name: Deploy staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_migrations:
+        description: Apply pending D1 migrations to the staging database
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-ai-agent-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Validate and deploy staging only
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Check out reviewed branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/otp-security
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.19
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Dependency security audit
+        run: npm audit --audit-level=high
+
+      - name: Typecheck and test
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Validate staging configuration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_D1_DATABASE_ID: ${{ vars.STAGING_D1_DATABASE_ID }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_FROM: ${{ vars.EMAIL_FROM }}
+        run: |
+          set -euo pipefail
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID STAGING_D1_DATABASE_ID SESSION_SECRET RESEND_API_KEY EMAIL_FROM; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required GitHub staging secret/variable: $name"
+              exit 1
+            fi
+          done
+          if [ "${#SESSION_SECRET}" -lt 32 ]; then
+            echo "::error::SESSION_SECRET must be at least 32 characters"
+            exit 1
+          fi
+          if ! printf '%s' "$EMAIL_FROM" | grep -Eq '^.+ <[^ <>]+@[^ <>]+>$'; then
+            echo "::error::EMAIL_FROM must look like Personal AI Agent <login@verified-domain.example>"
+            exit 1
+          fi
+          if ! printf '%s' "$STAGING_D1_DATABASE_ID" | grep -Eq '^[a-f0-9-]{36}$'; then
+            echo "::error::STAGING_D1_DATABASE_ID must be a Cloudflare D1 UUID"
+            exit 1
+          fi
+
+      - name: Configure staging D1 binding
+        env:
+          STAGING_D1_DATABASE_ID: ${{ vars.STAGING_D1_DATABASE_ID }}
+        run: |
+          set -euo pipefail
+          sed -i "s/REPLACE_WITH_STAGING_DATABASE_ID/$STAGING_D1_DATABASE_ID/g" wrangler.toml
+          if grep -q 'REPLACE_WITH_STAGING_DATABASE_ID' wrangler.toml; then
+            echo "::error::Staging D1 placeholder was not replaced"
+            exit 1
+          fi
+
+      - name: Apply staging migrations (opt-in)
+        if: ${{ inputs.apply_migrations }}
+        run: npx wrangler d1 migrations apply gpt-staging --env staging --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Configure staging secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$SESSION_SECRET" | npx wrangler secret put SESSION_SECRET --env staging
+          printf '%s' "$RESEND_API_KEY" | npx wrangler secret put RESEND_API_KEY --env staging
+
+      - name: Deploy staging Worker only
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EMAIL_FROM: ${{ vars.EMAIL_FROM }}
+        run: npx wrangler deploy --env staging --var "EMAIL_FROM:$EMAIL_FROM"
